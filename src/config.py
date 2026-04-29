@@ -675,6 +675,9 @@ class CrawlerConfig:
     timeout: int = 30
     verify_ssl: bool = True
     custom_headers: Dict[str, str] = field(default_factory=dict)
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -690,6 +693,9 @@ class KnowledgeGraphConfig:
     min_relation_confidence: float = 0.3
     deduplicate_entities: bool = True
     deduplicate_relations: bool = True
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -717,6 +723,9 @@ class RAGConfig:
     
     enable_reranking: bool = False
     rerank_model: str = ''
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -755,6 +764,9 @@ class LLMConfig:
     default_system_prompt: str = """你是一个专业的学术研究助手，擅长分析学术文献、提取关键信息、撰写综述报告。
 请基于提供的文献资料，以专业、客观、准确的方式回答问题或完成任务。
 输出格式要清晰、结构化，符合学术规范。"""
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -765,6 +777,9 @@ class AnalyzerConfig:
     max_authors_for_collaboration: int = 50
     wordcloud_max_words: int = 100
     method_evolution_min_mentions: int = 2
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -776,6 +791,9 @@ class OutputConfig:
     include_references: bool = True
     max_references: int = 50
     include_appendix: bool = False
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -787,6 +805,9 @@ class LoggingConfig:
     log_file: Optional[str] = None
     log_format: str = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
     use_color: bool = True
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
