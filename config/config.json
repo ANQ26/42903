@@ -1,0 +1,141 @@
+{
+    "version": "1.0",
+    "description": "智能文献综述系统主配置文件",
+    
+    "domain_template_id": "default",
+    
+    "crawler": {
+        "delay": 1.0,
+        "max_retries": 3,
+        "max_results": 20,
+        "sources": ["arxiv", "pubmed"],
+        "timeout": 30,
+        "verify_ssl": true,
+        "custom_headers": {}
+    },
+    
+    "knowledge_graph": {
+        "entity_types": ["research_topic", "method", "dataset", "author", "institution", "concept"],
+        "use_llm_for_extraction": true,
+        "llm_extraction_threshold": 0.5,
+        "enable_rule_based": true,
+        "min_entity_confidence": 0.3,
+        "min_relation_confidence": 0.3,
+        "deduplicate_entities": true,
+        "deduplicate_relations": true
+    },
+    
+    "rag": {
+        "chunk_size": 500,
+        "chunk_overlap": 100,
+        "chunk_strategy": "sentence",
+        "embedding_model": "all-MiniLM-L6-v2",
+        "embedding_device": "cpu",
+        "embedding_batch_size": 32,
+        "vector_store_type": "faiss",
+        "faiss_index_type": "FlatL2",
+        "normalize_embeddings": true,
+        "top_k": 5,
+        "rerank_top_k": 3,
+        "max_context_length": 4000,
+        "use_hybrid_search": true,
+        "semantic_weight": 0.7,
+        "keyword_weight": 0.3,
+        "enable_reranking": false,
+        "rerank_model": ""
+    },
+    
+    "llm": {
+        "model_type": "simple",
+        "model_name": "distilgpt2",
+        "model_path": null,
+        "device": "cpu",
+        "device_map": null,
+        "load_in_8bit": false,
+        "load_in_4bit": false,
+        "bnb_4bit_compute_dtype": "float16",
+        "bnb_4bit_quant_type": "nf4",
+        "bnb_4bit_use_double_quant": true,
+        "use_peft": false,
+        "peft_model_path": null,
+        "peft_adapter_name": "default",
+        "max_new_tokens": 1024,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": 50,
+        "repetition_penalty": 1.1,
+        "do_sample": true,
+        "num_beams": 1,
+        "early_stopping": false,
+        "trust_remote_code": false,
+        "use_auth_token": null,
+        "low_cpu_mem_usage": true,
+        "default_system_prompt": "你是一个专业的学术研究助手，擅长分析学术文献、提取关键信息、撰写综述报告。请基于提供的文献资料，以专业、客观、准确的方式回答问题或完成任务。输出格式要清晰、结构化，符合学术规范。"
+    },
+    
+    "analyzer": {
+        "hot_topics_count": 10,
+        "timeline_min_year": 2000,
+        "max_authors_for_collaboration": 50,
+        "wordcloud_max_words": 100,
+        "method_evolution_min_mentions": 2
+    },
+    
+    "output": {
+        "output_dir": "output",
+        "report_format": "markdown",
+        "include_visualization": true,
+        "include_references": true,
+        "max_references": 50,
+        "include_appendix": false
+    },
+    
+    "logging": {
+        "log_level": "INFO",
+        "log_to_console": true,
+        "log_to_file": true,
+        "log_file": null,
+        "log_format": "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        "use_color": true
+    },
+    
+    "custom_settings": {
+        "arxiv_categories": ["cs.AI", "cs.CL", "cs.CV", "cs.LG", "cs.NE"],
+        "pubmed_database": "pubmed",
+        "enable_parallel_processing": false,
+        "max_workers": 4
+    },
+    
+    "notes": {
+        "llm_configuration": {
+            "description": "LLM 配置说明",
+            "model_type_options": {
+                "simple": "基于规则的简单生成（默认，无需额外依赖）",
+                "huggingface": "使用 HuggingFace 本地模型（需要 transformers 库）",
+                "openai_compatible": "使用 OpenAI 兼容 API（需要 openai 库）",
+                "auto": "自动选择可用的最佳提供者"
+            },
+            "examples": {
+                "使用本地 HuggingFace 模型": {
+                    "model_type": "huggingface",
+                    "model_name": "gpt2",
+                    "device": "cpu"
+                },
+                "使用 OpenAI API": {
+                    "model_type": "openai_compatible",
+                    "model_name": "gpt-3.5-turbo"
+                },
+                "使用自定义 API（如 vLLM、Ollama）": {
+                    "model_type": "openai_compatible",
+                    "model_name": "custom-model",
+                    "OPENAI_BASE_URL": "http://localhost:8000/v1"
+                }
+            }
+        },
+        "domain_templates": {
+            "description": "领域模板说明",
+            "available_templates": ["default", "computer_science", "medicine"],
+            "custom_template_path": "可以通过 domain_template_path 参数加载自定义模板"
+        }
+    }
+}

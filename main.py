@@ -8,16 +8,34 @@ import sys
 import argparse
 from pathlib import Path
 from typing import List, Dict, Optional
+from dataclasses import asdict
+from datetime import datetime
 
-project_root = Path(__file__).parent.parent
+project_root = Path(__file__).parent
 sys.path.insert(0, str(project_root))
 
-from src.config import SystemConfig, load_config, save_config
-from src.crawler import DocumentLoader
+from src.config import (
+    SystemConfig,
+    load_config,
+    save_config,
+    get_default_config,
+    CrawlerConfig,
+    RAGConfig,
+    LLMConfig,
+    AnalyzerConfig,
+    OutputConfig,
+    LoggingConfig
+)
+from src.crawler import DocumentLoader, CrawlResult
 from src.knowledge_graph import KnowledgeGraphBuilder
 from src.rag import RAGEngine
 from src.llm import LLMService
 from src.review_generator import ReviewGenerator, ReviewReport
+from src.utils import (
+    setup_logger,
+    get_logger,
+    ConfigurationError
+)
 
 
 def print_banner():
@@ -38,17 +56,14 @@ class LiteratureReviewSystem:
     """文献综述系统主类"""
     
     def __init__(self, config: SystemConfig = None):
-        self.config = config or SystemConfig()
+        self.config = config or get_default_config()
         
-        self.document_loader = DocumentLoader(config.crawler.__dict__)
-        self.review_generator = ReviewGenerator({
-            'rag': config.rag.__dict__,
-            'knowledge_graph': config.knowledge_graph.__dict__,
-            'llm': config.llm.__dict__,
-            'analyzer': config.analyzer.__dict__
-        })
+        self.document_loader = DocumentLoader(self.config.crawler)
+        self.review_generator = None
         
-        self.papers = []
+        self.papers: List[Dict] = []
+        
+        logger.info("文献综述系统初始化完成")
     
     def search_papers(self, query: str, max_results: int = None, 
                     sources: List[str] = None) -> List[Dict]:
@@ -69,29 +84,28 @@ class LiteratureReviewSystem:
         if sources is None:
             sources = self.config.crawler.sources
         
-        print(f"正在搜索关于 '{query}' 的论文...")
-        print(f"数据源: {', '.join(sources)}")
-        print(f"最大结果数: {max_results}")
+        logger.info(f"正在搜索关于 '{query}' 的论文...")
+        logger.info(f"数据源: {', '.join(sources)}")
+        logger.info(f"最大结果数: {max_results}")
         
-        papers = self.document_loader.search_all(
+        papers, results = self.document_loader.search_all(
             query=query,
             sources=sources,
             max_results=max_results
         )
         
-        print(f"\n共找到 {len(papers)} 篇论文")
+        logger.info(f"\n共找到 {len(papers)} 篇论文")
         
         self.papers = papers
         
         return papers
     
     def load_papers_from_file(self, filepath: str) -> List[Dict]:
-        """
-        从文件加载论文"""
-        print(f"正在从文件加载论文: {filepath}")
+        """从文件加载论文"""
+        logger.info(f"正在从文件加载论文: {filepath}")
         
         papers = self.document_loader.load_results(filepath)
-        print(f"已加载 {len(papers)} 篇论文")
+        logger.info(f"已加载 {len(papers)} 篇论文")
         
         self.papers = papers
         
@@ -111,14 +125,25 @@ class LiteratureReviewSystem:
         if not self.papers:
             raise ValueError("没有加载论文数据，请先搜索或加载论文")
         
-        print("\n开始处理论文数据...")
+        logger.info("\n开始处理论文数据...")
+        
+        self.review_generator = ReviewGenerator(
+            config={
+                'rag': asdict(self.config.rag),
+                'knowledge_graph': asdict(self.config.knowledge_graph),
+                'llm': asdict(self.config.llm),
+                'analyzer': asdict(self.config.analyzer)
+            },
+            domain_template=self.config.get_domain_template()
+        )
+        
         self.review_generator.load_papers(self.papers)
         
-        print("\n处理完成！")
+        logger.info("\n处理完成！")
         
         stats = self.get_statistics()
-        print(f"- RAG 统计: {stats['rag']}")
-        print(f"- 知识图谱统计: {stats['knowledge_graph']}")
+        logger.info(f"- RAG 统计: {stats['rag']}")
+        logger.info(f"- 知识图谱统计: {stats['knowledge_graph']}")
     
     def generate_review(self, topic: str = None) -> ReviewReport:
         """
@@ -133,12 +158,15 @@ class LiteratureReviewSystem:
         if not self.papers:
             raise ValueError("没有加载论文数据，请先搜索或加载论文")
         
-        print(f"\n正在生成文献综述...")
+        if self.review_generator is None:
+            self.process_papers()
+        
+        logger.info(f"\n正在生成文献综述...")
         report = self.review_generator.generate_review(topic=topic)
         
-        print(f"综述生成完成！")
-        print(f"报告标题: {report.title}")
-        print(f"分析论文数: {report.total_papers}")
+        logger.info(f"综述生成完成！")
+        logger.info(f"报告标题: {report.title}")
+        logger.info(f"分析论文数: {report.total_papers}")
         
         return report
     
@@ -152,7 +180,7 @@ class LiteratureReviewSystem:
             filepath = os.path.join(output_dir, f"literature_review{format_ext}")
         
         report.save(filepath)
-        print(f"报告已保存到: {filepath}")
+        logger.info(f"报告已保存到: {filepath}")
         
         if self.config.output.include_visualization:
             kg_path = os.path.join(output_dir, 'knowledge_graph.html')
@@ -160,6 +188,9 @@ class LiteratureReviewSystem:
     
     def visualize_knowledge_graph(self, output_path: str = None):
         """可视化知识图谱"""
+        if self.review_generator is None:
+            raise ValueError("请先处理论文数据")
+        
         if output_path is None:
             output_dir = self.config.output.output_dir
             os.makedirs(output_dir, exist_ok=True)
@@ -169,21 +200,46 @@ class LiteratureReviewSystem:
     
     def get_statistics(self) -> Dict:
         """获取系统统计信息"""
-        return {
+        stats = {
             'total_papers': len(self.papers),
-            'rag': self.review_generator.get_rag_statistics(),
-            'knowledge_graph': self.review_generator.get_knowledge_graph_statistics()
+            'rag': {},
+            'knowledge_graph': {}
         }
+        
+        if self.review_generator:
+            try:
+                stats['rag'] = self.review_generator.get_rag_statistics()
+            except Exception as e:
+                logger.warning(f"获取 RAG 统计失败: {e}")
+            
+            try:
+                stats['knowledge_graph'] = self.review_generator.get_knowledge_graph_statistics()
+            except Exception as e:
+                logger.warning(f"获取知识图谱统计失败: {e}")
+        
+        return stats
     
     def save_all_data(self, path: str = None):
         """保存所有数据"""
         if path is None:
             path = os.path.join(self.config.output.output_dir, 'data')
         
-        self.review_generator.save_data(path)
+        if self.review_generator:
+            self.review_generator.save_data(path)
     
     def load_all_data(self, path: str):
         """加载所有数据"""
+        if self.review_generator is None:
+            self.review_generator = ReviewGenerator(
+                config={
+                    'rag': asdict(self.config.rag),
+                    'knowledge_graph': asdict(self.config.knowledge_graph),
+                    'llm': asdict(self.config.llm),
+                    'analyzer': asdict(self.config.analyzer)
+                },
+                domain_template=self.config.get_domain_template()
+            )
+        
         self.review_generator.load_data(path)
         self.papers = self.review_generator.papers
 
@@ -192,7 +248,8 @@ def run_interactive():
     """运行交互模式"""
     print_banner()
     
-    system = LiteratureReviewSystem()
+    config = get_default_config()
+    system = LiteratureReviewSystem(config)
     
     while True:
         print("\n" + "="*60)
@@ -219,11 +276,21 @@ def run_interactive():
             max_results_str = input("请输入最大结果数量 (默认20): ").strip()
             max_results = int(max_results_str) if max_results_str else 20
             
-            system.search_papers(query, max_results=max_results)
-            
-            save_choice = input("是否保存搜索结果? (y/n): ").strip().lower()
-            if save_choice == 'y':
-                system.save_papers()
+            try:
+                system.search_papers(query, max_results=max_results)
+                
+                print(f"\n找到 {len(system.papers)} 篇论文")
+                for i, paper in enumerate(system.papers[:5], 1):
+                    print(f"  {i}. {paper.get('title', 'Unknown')[:60]}...")
+                
+                save_choice = input("是否保存搜索结果? (y/n): ").strip().lower()
+                if save_choice == 'y':
+                    system.save_papers()
+                    print(f"论文已保存到: {config.output.output_dir}")
+                    
+            except Exception as e:
+                print(f"搜索失败: {e}")
+                logger.error(f"搜索失败: {e}", exc_info=True)
         
         elif choice == '2':
             filepath = input("请输入论文文件路径: ").strip()
@@ -235,13 +302,19 @@ def run_interactive():
                 print(f"文件不存在: {filepath}")
                 continue
             
-            system.load_papers_from_file(filepath)
+            try:
+                system.load_papers_from_file(filepath)
+            except Exception as e:
+                print(f"加载失败: {e}")
         
         elif choice == '3':
             try:
                 system.process_papers()
             except ValueError as e:
                 print(f"错误: {e}")
+            except Exception as e:
+                print(f"处理失败: {e}")
+                logger.error(f"处理失败: {e}", exc_info=True)
         
         elif choice == '4':
             try:
@@ -255,16 +328,25 @@ def run_interactive():
                 print("="*60)
                 for section in report.sections[:3]:
                     print(f"\n## {section['title']}")
-                    print(section['content'][:500] + "..." if len(section['content']) > 500 else section['content'])
+                    content = section['content']
+                    print(content[:500] + "..." if len(content) > 500 else content)
+                
+                print(f"\n关键洞察:")
+                for i, insight in enumerate(report.key_insights, 1):
+                    print(f"  {i}. {insight}")
                 
                 system.save_report(report)
                 
             except ValueError as e:
                 print(f"错误: {e}")
+            except Exception as e:
+                print(f"生成综述失败: {e}")
+                logger.error(f"生成综述失败: {e}", exc_info=True)
         
         elif choice == '5':
             try:
                 system.visualize_knowledge_graph()
+                print(f"知识图谱已保存到: {config.output.output_dir}")
             except Exception as e:
                 print(f"错误: {e}")
         
@@ -273,8 +355,10 @@ def run_interactive():
                 stats = system.get_statistics()
                 print("\n系统统计信息:")
                 print(f"论文总数: {stats['total_papers']}")
-                print(f"RAG 统计: {stats['rag']}")
-                print(f"知识图谱统计: {stats['knowledge_graph']}")
+                if stats['rag']:
+                    print(f"RAG 统计: {stats['rag']}")
+                if stats['knowledge_graph']:
+                    print(f"知识图谱统计: {stats['knowledge_graph']}")
             except Exception as e:
                 print(f"错误: {e}")
         
@@ -283,6 +367,7 @@ def run_interactive():
                 path = input("请输入保存路径 (可选): ").strip()
                 path = path if path else None
                 system.save_all_data(path)
+                print(f"数据已保存")
             except Exception as e:
                 print(f"错误: {e}")
         
@@ -296,7 +381,11 @@ def run_interactive():
                 print(f"路径不存在: {path}")
                 continue
             
-            system.load_all_data(path)
+            try:
+                system.load_all_data(path)
+                print(f"已加载 {len(system.papers)} 篇论文")
+            except Exception as e:
+                print(f"加载失败: {e}")
         
         elif choice == '0':
             print("感谢使用，再见！")
@@ -308,11 +397,12 @@ def run_interactive():
 
 def run_cli(args):
     """运行命令行模式"""
-    system = LiteratureReviewSystem()
+    config = get_default_config()
     
     if args.config:
         config = load_config(args.config)
-        system = LiteratureReviewSystem(config)
+    
+    system = LiteratureReviewSystem(config)
     
     if args.query:
         papers = system.search_papers(
@@ -371,6 +461,8 @@ def main():
                         help='运行交互模式 (默认)')
     parser.add_argument('--config', '-c', type=str,
                         help='配置文件路径')
+    parser.add_argument('--domain', '-d', type=str, default='default',
+                        help='领域模板 (default, computer_science, medicine 等)')
     
     parser.add_argument('--query', '-q', type=str,
                         help='搜索关键词')
@@ -399,7 +491,46 @@ def main():
     parser.add_argument('--load_data', type=str,
                         help='从目录加载数据')
     
+    parser.add_argument('--llm_type', type=str,
+                        help='LLM 类型 (simple, huggingface, openai_compatible)')
+    parser.add_argument('--llm_model', type=str,
+                        help='LLM 模型名称')
+    parser.add_argument('--api_key', type=str,
+                        help='API Key (用于 OpenAI 兼容 API)')
+    parser.add_argument('--base_url', type=str,
+                        help='API 基础 URL (用于 OpenAI 兼容 API)')
+    
     args = parser.parse_args()
+    
+    if args.domain:
+        from src.config import get_template_manager
+        manager = get_template_manager()
+        template = manager.get_template(args.domain)
+        default_config = get_default_config()
+        default_config.set_domain_template(template)
+    
+    if args.llm_type:
+        default_config = get_default_config()
+        default_config.llm.model_type = args.llm_type
+    
+    if args.llm_model:
+        default_config = get_default_config()
+        default_config.llm.model_name = args.llm_model
+    
+    if args.api_key:
+        os.environ['OPENAI_API_KEY'] = args.api_key
+    
+    if args.base_url:
+        os.environ['OPENAI_BASE_URL'] = args.base_url
+    
+    log_config = LoggingConfig()
+    setup_logger(
+        name='literature_review',
+        log_level=log_config.log_level,
+        log_file=os.path.join('logs', f'app_{datetime.now().strftime("%Y%m%d")}.log') if log_config.log_to_file else None,
+        include_console=log_config.log_to_console,
+        include_color=log_config.use_color
+    )
     
     if len(sys.argv) == 1 or args.interactive:
         run_interactive()

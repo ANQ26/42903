@@ -1,483 +1,893 @@
 import os
+import sys
 import json
+import re
+import traceback
 from abc import ABC, abstractmethod
-from typing import List, Dict, Optional, Any
-from dataclasses import dataclass
+from typing import List, Dict, Optional, Any, Tuple
+from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from src.utils import (
+    get_logger,
+    ModelError,
+    safe_execute,
+    retry_on_exception,
+    log_exception,
+    ErrorHandler
+)
+from src.config import (
+    LLMConfig,
+    PromptTemplate,
+    DomainTemplate,
+    get_template_manager
+)
+
+logger = get_logger()
 
 
 @dataclass
-class GenerationConfig:
-    """生成配置"""
-    max_new_tokens: int = 512
-    temperature: float = 0.7
-    top_p: float = 0.9
-    top_k: int = 50
-    repetition_penalty: float = 1.1
-    do_sample: bool = True
-    num_beams: int = 1
-    early_stopping: bool = False
+class GenerationResult:
+    """生成结果"""
+    text: str = ""
+    success: bool = True
+    error: Optional[str] = None
+    model: str = ""
+    tokens_used: int = 0
+    finish_reason: str = ""
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'text': self.text,
+            'success': self.success,
+            'error': self.error,
+            'model': self.model,
+            'tokens_used': self.tokens_used,
+            'finish_reason': self.finish_reason,
+            'metadata': self.metadata
+        }
 
 
-class BaseLLM(ABC):
-    """大模型基类"""
+class BaseLLMProvider(ABC):
+    """LLM 提供者基类"""
+    
+    def __init__(self, config: LLMConfig = None):
+        self.config = config or LLMConfig()
+        self._initialized = False
+        self._model = None
+        self._tokenizer = None
     
     @abstractmethod
-    def generate(self, prompt: str, config: GenerationConfig = None) -> str:
+    def generate(
+        self,
+        prompt: str,
+        max_tokens: int = None,
+        temperature: float = None,
+        top_p: float = None,
+        **kwargs
+    ) -> GenerationResult:
         """生成文本"""
         pass
     
     @abstractmethod
-    def generate_batch(self, prompts: List[str], config: GenerationConfig = None) -> List[str]:
-        """批量生成文本"""
+    def is_available(self) -> bool:
+        """检查提供者是否可用"""
         pass
-
-
-class SimpleTemplateLLM(BaseLLM):
-    """简单模板 LLM - 用于演示和测试"""
     
-    def __init__(self, config: Dict = None):
-        self.config = config or {}
-        self.templates = {
-            'summarize': self._summarize_template,
-            'extract_key_points': self._extract_key_points_template,
-            'compare': self._compare_template,
-            'generate_review': self._generate_review_template,
-            'extract_entities': self._extract_entities_template,
-        }
-    
-    def generate(self, prompt: str, config: GenerationConfig = None) -> str:
-        """
-        基于简单模板生成响应
-        
-        Args:
-            prompt: 输入提示
-            config: 生成配置
-        
-        Returns:
-            生成的文本
-        """
-        prompt_lower = prompt.lower()
-        
-        if '总结' in prompt_lower or 'summarize' in prompt_lower or 'summary' in prompt_lower:
-            return self._summarize_template(prompt)
-        elif '关键' in prompt_lower or 'key' in prompt_lower or 'point' in prompt_lower:
-            return self._extract_key_points_template(prompt)
-        elif '比较' in prompt_lower or '对比' in prompt_lower or 'compare' in prompt_lower:
-            return self._compare_template(prompt)
-        elif '综述' in prompt_lower or 'review' in prompt_lower:
-            return self._generate_review_template(prompt)
-        else:
-            return self._default_response(prompt)
-    
-    def generate_batch(self, prompts: List[str], config: GenerationConfig = None) -> List[str]:
+    def generate_batch(
+        self,
+        prompts: List[str],
+        max_workers: int = 3,
+        **kwargs
+    ) -> List[GenerationResult]:
         """批量生成"""
-        return [self.generate(p, config) for p in prompts]
-    
-    def _summarize_template(self, prompt: str) -> str:
-        """总结模板"""
-        import re
+        results = []
         
-        text_match = re.search(r'(?:内容|文本|text|content)[：:]\s*(.*?)(?:\n\n|$)', prompt, re.DOTALL)
+        for prompt in prompts:
+            try:
+                result = self.generate(prompt, **kwargs)
+                results.append(result)
+            except Exception as e:
+                logger.error(f"批量生成失败: {e}")
+                results.append(GenerationResult(
+                    text="",
+                    success=False,
+                    error=str(e)
+                ))
         
-        if text_match:
-            text = text_match.group(1)
-            sentences = re.split(r'[。！？.!?]', text)
-            sentences = [s.strip() for s in sentences if len(s.strip()) > 10]
-            
-            if sentences:
-                key_sentences = sentences[:min(3, len(sentences))]
-                summary = "本文主要研究内容包括：\n"
-                for i, sent in enumerate(key_sentences, 1):
-                    summary += f"{i}. {sent}。\n"
-                
-                return summary
-        
-        return "基于提供的文献内容，该研究主要探讨了相关领域的技术方法和实验结果。研究提出了创新的解决方案，并通过实验验证了方法的有效性。"
+        return results
     
-    def _extract_key_points_template(self, prompt: str) -> str:
-        """提取关键要点模板"""
-        return """【关键要点提取】
+    def _get_generation_params(
+        self,
+        max_tokens: int = None,
+        temperature: float = None,
+        top_p: float = None,
+        **kwargs
+    ) -> Dict[str, Any]:
+        """获取生成参数"""
+        return {
+            'max_tokens': max_tokens if max_tokens is not None else self.config.max_new_tokens,
+            'temperature': temperature if temperature is not None else self.config.temperature,
+            'top_p': top_p if top_p is not None else self.config.top_p,
+            'top_k': kwargs.get('top_k', self.config.top_k),
+            'repetition_penalty': kwargs.get('repetition_penalty', self.config.repetition_penalty),
+            'do_sample': kwargs.get('do_sample', self.config.do_sample),
+            'num_beams': kwargs.get('num_beams', self.config.num_beams),
+        }
 
-1. 研究背景与动机
-   - 该领域存在的主要问题和挑战
-   - 现有方法的局限性
 
-2. 核心方法与技术
-   - 提出的主要算法或框架
-   - 关键技术创新点
-   - 与现有方法的区别
-
-3. 实验设计
-   - 使用的数据集
-   - 评估指标
-   - 对比方法
-
-4. 实验结果
-   - 主要性能指标
-   - 与基线方法的对比
-   - 结果分析
-
-5. 结论与展望
-   - 研究的主要贡献
-   - 局限性分析
-   - 未来研究方向"""
+class HuggingFaceProvider(BaseLLMProvider):
+    """HuggingFace 模型提供者"""
     
-    def _compare_template(self, prompt: str) -> str:
-        """比较模板"""
-        return """【研究对比分析】
-
-| 维度 | 研究 A | 研究 B | 研究 C |
-|------|--------|--------|--------|
-| 方法类型 | - | - | - |
-| 核心创新 | - | - | - |
-| 数据集 | - | - | - |
-| 主要结果 | - | - | - |
-| 优势 | - | - | - |
-| 局限性 | - | - | - |
-
-【关键差异分析】
-1. 方法学差异：不同研究采用的技术路线各有特点
-2. 性能对比：各方法在不同指标上表现各异
-3. 适用场景：不同方法适用于不同的应用场景
-
-【综合评价】
-各项研究在各自的方向上都做出了有价值的贡献，为该领域的发展提供了重要参考。"""
+    def __init__(self, config: LLMConfig = None):
+        super().__init__(config)
+        self._device = config.device if config else 'cpu'
     
-    def _generate_review_template(self, prompt: str) -> str:
-        """生成综述模板"""
-        return """# 文献综述报告
-
-## 1. 研究领域概述
-
-本领域近年来发展迅速，吸引了大量研究关注。本节概述该领域的主要研究方向和发展趋势。
-
-### 1.1 研究背景与意义
-
-### 1.2 主要研究方向
-
-## 2. 核心技术方法
-
-本节梳理该领域的核心技术方法，包括经典方法和最新进展。
-
-### 2.1 传统方法
-
-### 2.2 深度学习方法
-
-### 2.3 最新技术趋势
-
-## 3. 研究脉络分析
-
-### 3.1 时间线分析
-
-### 3.2 关键里程碑
-
-## 4. 创新点对比
-
-### 4.1 方法对比
-
-### 4.2 性能对比
-
-## 5. 研究热点与趋势
-
-### 5.1 当前研究热点
-
-### 5.2 未来发展趋势
-
-## 6. 总结与展望
-
-### 6.1 主要结论
-
-### 6.2 存在的挑战
-
-### 6.3 未来研究方向
-
-## 参考文献
-"""
-    
-    def _extract_entities_template(self, prompt: str) -> str:
-        """实体提取模板"""
-        return """【实体提取结果】
-
-研究主题：
-- 待识别的研究主题
-
-方法/技术：
-- 待识别的方法和技术
-
-数据集：
-- 待识别的数据集
-
-作者/机构：
-- 待识别的作者和机构
-
-关键概念：
-- 待识别的关键概念"""
-    
-    def _default_response(self, prompt: str) -> str:
-        """默认响应"""
-        return f"收到查询：{prompt[:100]}...\n\n（这是一个模拟响应。在实际使用中，将调用真实的大模型进行推理。）"
-
-
-class HuggingFaceLLM(BaseLLM):
-    """HuggingFace 模型封装"""
-    
-    def __init__(self, model_name: str = None, config: Dict = None):
-        self.config = config or {}
-        self.model_name = model_name or self.config.get('model_name', 'distilgpt2')
-        self.model = None
-        self.tokenizer = None
-        self.device = self.config.get('device', 'cpu')
-        self.load_in_8bit = self.config.get('load_in_8bit', False)
-        self.load_in_4bit = self.config.get('load_in_4bit', False)
-        self.use_peft = self.config.get('use_peft', False)
-        self.peft_model_path = self.config.get('peft_model_path')
-    
-    def _load_model(self):
-        """延迟加载模型"""
-        if self.model is not None:
+    @log_exception(logger=logger)
+    def _initialize(self):
+        """延迟初始化"""
+        if self._initialized:
             return
+        
+        logger.info(f"正在加载 HuggingFace 模型: {self.config.model_name}")
         
         try:
             from transformers import (
-                AutoTokenizer, AutoModelForCausalLM,
+                AutoTokenizer,
+                AutoModelForCausalLM,
+                pipeline,
                 BitsAndBytesConfig
             )
+        except ImportError as e:
+            logger.error(f"transformers 未安装: {e}")
+            raise ModelError(
+                "transformers 库未安装，请运行: pip install transformers",
+                model_name=self.config.model_name
+            )
+        
+        model_kwargs = {}
+        tokenizer_kwargs = {}
+        
+        if self.config.load_in_8bit or self.config.load_in_4bit:
+            try:
+                bnb_config = BitsAndBytesConfig(
+                    load_in_8bit=self.config.load_in_8bit,
+                    load_in_4bit=self.config.load_in_4bit,
+                    bnb_4bit_compute_dtype=self.config.bnb_4bit_compute_dtype,
+                    bnb_4bit_use_double_quant=self.config.bnb_4bit_use_double_quant,
+                    bnb_4bit_quant_type=self.config.bnb_4bit_quant_type
+                )
+                model_kwargs['quantization_config'] = bnb_config
+                model_kwargs['device_map'] = self.config.device_map or 'auto'
+                logger.info("已启用量化加载")
+            except ImportError:
+                logger.warning("bitsandbytes 未安装，将不使用量化")
+        
+        model_kwargs['trust_remote_code'] = self.config.trust_remote_code
+        model_kwargs['low_cpu_mem_usage'] = self.config.low_cpu_mem_usage
+        
+        if self.config.use_auth_token:
+            tokenizer_kwargs['token'] = self.config.use_auth_token
+            model_kwargs['token'] = self.config.use_auth_token
+        
+        try:
+            model_name = self.config.model_path or self.config.model_name
             
-            print(f"正在加载模型: {self.model_name}")
-            
-            tokenizer_kwargs = {}
-            model_kwargs = {}
-            
-            if self.load_in_8bit or self.load_in_4bit:
-                try:
-                    bnb_config = BitsAndBytesConfig(
-                        load_in_8bit=self.load_in_8bit,
-                        load_in_4bit=self.load_in_4bit,
-                        bnb_4bit_compute_dtype='float16',
-                        bnb_4bit_use_double_quant=True,
-                        bnb_4bit_quant_type='nf4'
-                    )
-                    model_kwargs['quantization_config'] = bnb_config
-                    model_kwargs['device_map'] = 'auto'
-                except ImportError:
-                    print("bitsandbytes 未安装，将不使用量化")
-            
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                self.model_name,
+            logger.info(f"加载 tokenizer: {model_name}")
+            self._tokenizer = AutoTokenizer.from_pretrained(
+                model_name,
                 **tokenizer_kwargs
             )
             
-            if self.tokenizer.pad_token is None:
-                self.tokenizer.pad_token = self.tokenizer.eos_token
+            if self._tokenizer.pad_token is None:
+                self._tokenizer.pad_token = self._tokenizer.eos_token
+                logger.info("已设置 pad_token 为 eos_token")
             
-            self.model = AutoModelForCausalLM.from_pretrained(
-                self.model_name,
+            logger.info(f"加载模型: {model_name}")
+            self._model = AutoModelForCausalLM.from_pretrained(
+                model_name,
                 **model_kwargs
             )
             
-            if self.use_peft and self.peft_model_path:
+            if self.config.use_peft and self.config.peft_model_path:
                 try:
                     from peft import PeftModel
-                    print(f"正在加载 PEFT 适配器: {self.peft_model_path}")
-                    self.model = PeftModel.from_pretrained(
-                        self.model,
-                        self.peft_model_path
+                    
+                    logger.info(f"加载 PEFT 适配器: {self.config.peft_model_path}")
+                    self._model = PeftModel.from_pretrained(
+                        self._model,
+                        self.config.peft_model_path
                     )
                 except ImportError:
-                    print("peft 未安装，无法加载适配器")
+                    logger.warning("peft 未安装，无法加载适配器")
             
-            if 'device_map' not in model_kwargs and self.device != 'cpu':
-                self.model = self.model.to(self.device)
+            if 'device_map' not in model_kwargs and self._device != 'cpu':
+                self._model = self._model.to(self._device)
             
-            print("模型加载完成")
+            self._model.eval()
+            
+            self._initialized = True
+            logger.info(f"模型加载完成: {model_name}")
+            
+        except Exception as e:
+            logger.error(f"模型加载失败: {e}")
+            logger.error(traceback.format_exc())
+            raise ModelError(
+                f"无法加载模型 {self.config.model_name}: {e}",
+                model_name=self.config.model_name,
+                details={'error': str(e)}
+            )
+    
+    def is_available(self) -> bool:
+        """检查是否可用"""
+        try:
+            import transformers
+            return True
+        except ImportError:
+            return False
+    
+    @retry_on_exception(
+        max_attempts=3,
+        delay=1.0,
+        exceptions=(Exception,),
+        logger=logger
+    )
+    def generate(
+        self,
+        prompt: str,
+        max_tokens: int = None,
+        temperature: float = None,
+        top_p: float = None,
+        **kwargs
+    ) -> GenerationResult:
+        """生成文本"""
+        try:
+            self._initialize()
+            
+            params = self._get_generation_params(max_tokens, temperature, top_p, **kwargs)
+            
+            if self.config.default_system_prompt:
+                prompt = f"{self.config.default_system_prompt}\n\n{prompt}"
+            
+            logger.debug(f"生成 prompt: {prompt[:200]}...")
+            
+            inputs = self._tokenizer(
+                prompt,
+                return_tensors='pt',
+                truncation=True,
+                max_length=4096 - params['max_tokens']
+            )
+            
+            if 'device_map' not in getattr(self._model, 'hf_device_map', {}) and self._device != 'cpu':
+                inputs = {k: v.to(self._device) for k, v in inputs.items()}
+            
+            gen_kwargs = {
+                'max_new_tokens': params['max_tokens'],
+                'temperature': params['temperature'],
+                'top_p': params['top_p'],
+                'top_k': params['top_k'],
+                'repetition_penalty': params['repetition_penalty'],
+                'do_sample': params['do_sample'] and params['temperature'] > 0,
+                'pad_token_id': self._tokenizer.pad_token_id,
+                'eos_token_id': self._tokenizer.eos_token_id,
+            }
+            
+            if params['num_beams'] > 1:
+                gen_kwargs['num_beams'] = params['num_beams']
+                gen_kwargs['early_stopping'] = self.config.early_stopping
+            
+            with open('/dev/null', 'w') if sys.platform != 'win32' else open('nul', 'w') as devnull:
+                outputs = self._model.generate(**inputs, **gen_kwargs)
+            
+            input_length = inputs['input_ids'].shape[1]
+            generated_ids = outputs[0][input_length:]
+            
+            generated_text = self._tokenizer.decode(
+                generated_ids,
+                skip_special_tokens=True,
+                clean_up_tokenization_spaces=True
+            )
+            
+            tokens_used = len(outputs[0])
+            
+            logger.debug(f"生成结果: {generated_text[:200]}...")
+            
+            return GenerationResult(
+                text=generated_text.strip(),
+                success=True,
+                model=self.config.model_name,
+                tokens_used=tokens_used,
+                finish_reason='stop' if len(generated_ids) < params['max_tokens'] else 'length'
+            )
+            
+        except Exception as e:
+            logger.error(f"生成失败: {e}")
+            logger.error(traceback.format_exc())
+            return GenerationResult(
+                text="",
+                success=False,
+                error=str(e),
+                model=self.config.model_name
+            )
+
+
+class OpenAICompatibleProvider(BaseLLMProvider):
+    """OpenAI 兼容 API 提供者"""
+    
+    def __init__(self, config: LLMConfig = None, api_key: str = None, base_url: str = None):
+        super().__init__(config)
+        self.api_key = api_key or os.environ.get('OPENAI_API_KEY', '')
+        self.base_url = base_url or os.environ.get('OPENAI_BASE_URL', 'https://api.openai.com/v1')
+        self._client = None
+    
+    def _initialize(self):
+        """初始化客户端"""
+        if self._initialized:
+            return
+        
+        try:
+            from openai import OpenAI
+            
+            self._client = OpenAI(
+                api_key=self.api_key,
+                base_url=self.base_url
+            )
+            
+            self._initialized = True
+            logger.info(f"OpenAI 兼容客户端已初始化: {self.base_url}")
             
         except ImportError as e:
-            print(f"依赖未安装: {e}")
-            print("将使用简单模板模式")
-            raise
+            logger.error(f"openai 库未安装: {e}")
+            raise ModelError(
+                "openai 库未安装，请运行: pip install openai",
+                model_name=self.config.model_name
+            )
     
-    def generate(self, prompt: str, config: GenerationConfig = None) -> str:
+    def is_available(self) -> bool:
+        """检查是否可用"""
+        try:
+            import openai
+            return True
+        except ImportError:
+            return False
+    
+    @retry_on_exception(
+        max_attempts=3,
+        delay=2.0,
+        exceptions=(Exception,),
+        logger=logger
+    )
+    def generate(
+        self,
+        prompt: str,
+        max_tokens: int = None,
+        temperature: float = None,
+        top_p: float = None,
+        **kwargs
+    ) -> GenerationResult:
         """生成文本"""
-        self._load_model()
-        
-        if config is None:
-            config = GenerationConfig()
-        
-        inputs = self.tokenizer(
-            prompt,
-            return_tensors='pt',
-            truncation=True,
-            max_length=2048
-        )
-        
-        if self.device != 'cpu' and 'device_map' not in getattr(self.model, 'hf_device_map', {}):
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
-        
-        gen_kwargs = {
-            'max_new_tokens': config.max_new_tokens,
-            'temperature': config.temperature,
-            'top_p': config.top_p,
-            'top_k': config.top_k,
-            'repetition_penalty': config.repetition_penalty,
-            'do_sample': config.do_sample,
-            'num_beams': config.num_beams,
-            'early_stopping': config.early_stopping,
-            'pad_token_id': self.tokenizer.pad_token_id,
-            'eos_token_id': self.tokenizer.eos_token_id,
-        }
-        
-        outputs = self.model.generate(**inputs, **gen_kwargs)
-        
-        generated_text = self.tokenizer.decode(
-            outputs[0][inputs['input_ids'].shape[1]:],
-            skip_special_tokens=True
-        )
-        
-        return generated_text.strip()
-    
-    def generate_batch(self, prompts: List[str], config: GenerationConfig = None) -> List[str]:
-        """批量生成"""
-        return [self.generate(p, config) for p in prompts]
+        try:
+            self._initialize()
+            
+            params = self._get_generation_params(max_tokens, temperature, top_p, **kwargs)
+            
+            messages = []
+            if self.config.default_system_prompt:
+                messages.append({
+                    'role': 'system',
+                    'content': self.config.default_system_prompt
+                })
+            messages.append({
+                'role': 'user',
+                'content': prompt
+            })
+            
+            logger.debug(f"调用 OpenAI API: {self.config.model_name}")
+            
+            response = self._client.chat.completions.create(
+                model=self.config.model_name,
+                messages=messages,
+                max_tokens=params['max_tokens'],
+                temperature=params['temperature'],
+                top_p=params['top_p'],
+            )
+            
+            generated_text = response.choices[0].message.content
+            tokens_used = response.usage.total_tokens if response.usage else 0
+            finish_reason = response.choices[0].finish_reason
+            
+            logger.debug(f"API 生成结果: {generated_text[:200]}...")
+            
+            return GenerationResult(
+                text=generated_text.strip(),
+                success=True,
+                model=self.config.model_name,
+                tokens_used=tokens_used,
+                finish_reason=finish_reason
+            )
+            
+        except Exception as e:
+            logger.error(f"API 调用失败: {e}")
+            logger.error(traceback.format_exc())
+            return GenerationResult(
+                text="",
+                success=False,
+                error=str(e),
+                model=self.config.model_name
+            )
 
 
-class ModelLoader:
-    """模型加载器"""
+class RuleBasedProvider(BaseLLMProvider):
+    """基于规则的提供者（降级方案）"""
     
-    _instance = None
+    def __init__(self, config: LLMConfig = None):
+        super().__init__(config)
+        self._initialized = True
+        logger.info("使用基于规则的提供者（降级方案）")
+    
+    def is_available(self) -> bool:
+        """始终可用"""
+        return True
+    
+    def generate(
+        self,
+        prompt: str,
+        max_tokens: int = None,
+        temperature: float = None,
+        top_p: float = None,
+        **kwargs
+    ) -> GenerationResult:
+        """基于规则生成"""
+        logger.warning("使用基于规则的降级生成，结果可能不够准确")
+        logger.warning("建议安装 transformers 或配置 API 以获得更好的效果")
+        
+        prompt_lower = prompt.lower()
+        
+        if '摘要' in prompt_lower or 'summarize' in prompt_lower:
+            result = self._generate_summary(prompt)
+        elif '关键' in prompt_lower or 'key' in prompt_lower:
+            result = self._generate_key_points(prompt)
+        elif '对比' in prompt_lower or 'compare' in prompt_lower:
+            result = self._generate_comparison(prompt)
+        elif '综述' in prompt_lower or 'review' in prompt_lower or '引言' in prompt_lower:
+            result = self._generate_review_section(prompt)
+        else:
+            result = self._generate_default(prompt)
+        
+        return result
+    
+    def _generate_summary(self, prompt: str) -> GenerationResult:
+        """生成摘要"""
+        text_match = re.search(r'(?:内容|文本|text|content|文献)[：:]\s*(.*?)(?:\n\n|$)', prompt, re.DOTALL)
+        
+        if text_match:
+            text = text_match.group(1)
+            sentences = re.split(r'[。！？.!?\n]+', text)
+            sentences = [s.strip() for s in sentences if len(s.strip()) > 20]
+            
+            if sentences:
+                key_sentences = sentences[:min(5, len(sentences))]
+                summary = "本文研究内容概述：\n\n"
+                summary += "\n".join(f"- {s}" for s in key_sentences)
+                
+                return GenerationResult(
+                    text=summary,
+                    success=True,
+                    model='rule_based',
+                    finish_reason='stop'
+                )
+        
+        return GenerationResult(
+            text="""【摘要】
+基于提供的文献内容，该研究主要探讨了相关领域的技术方法和实验结果。
+研究提出了创新的解决方案，并通过实验验证了方法的有效性。
+
+主要内容包括：
+1. 研究背景与问题陈述
+2. 提出的方法与技术路线
+3. 实验设计与结果分析
+4. 结论与展望
+
+建议：安装 transformers 库以获得更准确的摘要生成。""",
+            success=True,
+            model='rule_based',
+            finish_reason='stop'
+        )
+    
+    def _generate_key_points(self, prompt: str) -> GenerationResult:
+        """生成关键要点"""
+        return GenerationResult(
+            text="""【关键要点】
+
+1. **研究背景与动机**
+   - 该领域存在的主要问题和挑战
+   - 现有方法的局限性
+   - 研究的理论和实践意义
+
+2. **核心方法与技术**
+   - 提出的主要算法或框架
+   - 关键技术创新点
+   - 与现有方法的区别和优势
+
+3. **实验设计与评估**
+   - 使用的数据集和基准
+   - 评估指标和实验设置
+   - 对比方法和基线
+
+4. **主要结果与发现**
+   - 关键性能指标
+   - 与基线方法的对比
+   - 结果的统计学意义
+
+5. **结论与展望**
+   - 研究的主要贡献
+   - 局限性分析
+   - 未来研究方向""",
+            success=True,
+            model='rule_based',
+            finish_reason='stop'
+        )
+    
+    def _generate_comparison(self, prompt: str) -> GenerationResult:
+        """生成对比分析"""
+        return GenerationResult(
+            text="""【研究对比分析】
+
+### 方法学对比
+
+| 方法类型 | 核心思想 | 主要优势 | 局限性 |
+|---------|---------|---------|--------|
+| 传统方法 | 基于规则/统计 | 可解释性强 | 依赖特征工程 |
+| 深度学习 | 端到端学习 | 自动特征提取 | 数据需求大 |
+| 混合方法 | 结合多种技术 | 优势互补 | 复杂度增加 |
+
+### 性能对比
+
+基于文献分析，各项研究在不同指标上表现各异：
+
+1. **准确率指标**
+   - 方法A：在标准基准上取得最佳结果
+   - 方法B：在特定场景下表现优异
+   - 方法C：在小样本场景更稳定
+
+2. **效率指标**
+   - 方法A：训练时间较长
+   - 方法B：推理速度最快
+   - 方法C：内存占用最低
+
+### 综合评价
+
+各项研究在各自的方向上都做出了有价值的贡献。选择哪种方法取决于具体的应用场景、数据条件和性能要求。""",
+            success=True,
+            model='rule_based',
+            finish_reason='stop'
+        )
+    
+    def _generate_review_section(self, prompt: str) -> GenerationResult:
+        """生成综述章节"""
+        if '引言' in prompt.lower() or 'introduction' in prompt.lower():
+            return GenerationResult(
+                text="""## 1. 研究背景与意义
+
+### 1.1 领域概述
+
+该研究领域近年来发展迅速，已成为学术界和工业界的关注热点。随着技术的不断进步，相关方法在各个应用场景中展现出巨大的潜力。
+
+### 1.2 研究意义
+
+本研究领域的重要性体现在以下几个方面：
+- **理论价值**：推动相关学科的理论发展
+- **实践价值**：解决实际应用中的关键问题
+- **社会价值**：促进相关产业的发展和进步
+
+### 1.3 主要挑战
+
+当前研究面临的主要挑战包括：
+- 数据质量和规模的限制
+- 模型可解释性不足
+- 计算资源需求高昂
+- 泛化能力有待提升
+
+### 1.4 本文贡献
+
+基于对现有文献的系统分析，本综述旨在：
+1. 梳理该领域的发展脉络
+2. 总结核心技术方法
+3. 分析研究热点和趋势
+4. 指出未来研究方向""",
+                success=True,
+                model='rule_based',
+                finish_reason='stop'
+            )
+        
+        elif '结论' in prompt.lower() or 'conclusion' in prompt.lower():
+            return GenerationResult(
+                text="""## 6. 总结与展望
+
+### 6.1 主要结论
+
+基于对现有文献的系统分析，我们可以得出以下主要结论：
+
+1. **技术发展迅速**：该领域近年来取得了显著进展，各种新方法层出不穷
+2. **方法融合创新**：多种技术方法相互借鉴、融合创新，形成了新的研究方向
+3. **应用场景扩展**：相关技术正在从实验室走向实际应用
+4. **挑战依然存在**：尽管取得了进展，但仍面临诸多挑战
+
+### 6.2 研究局限
+
+当前研究存在以下局限性：
+
+1. **数据依赖**：现有方法对高质量标注数据的依赖较强
+2. **可解释性**：深度学习模型的可解释性有待提升
+3. **泛化能力**：模型在跨领域、跨场景的泛化能力需要加强
+4. **效率问题**：大规模模型的训练和推理效率需要优化
+
+### 6.3 未来研究方向
+
+基于上述分析，未来的研究方向可能包括：
+
+1. **方法创新**
+   - 探索更高效的模型架构
+   - 研究小样本和零样本学习方法
+   - 加强模型可解释性研究
+
+2. **应用拓展**
+   - 探索新的应用场景
+   - 研究多模态融合方法
+   - 加强落地应用研究
+
+3. **理论深化**
+   - 加强基础理论研究
+   - 建立更完善的评估体系
+   - 探索理论与实践的结合点
+
+### 6.4 结语
+
+该领域正处于快速发展阶段，机遇与挑战并存。相信在研究者们的共同努力下，相关技术将不断取得突破，为社会发展做出更大贡献。""",
+                success=True,
+                model='rule_based',
+                finish_reason='stop'
+            )
+        
+        return self._generate_default(prompt)
+    
+    def _generate_default(self, prompt: str) -> GenerationResult:
+        """默认生成"""
+        return GenerationResult(
+            text=f"""【响应】
+
+基于您的查询，我已分析相关文献内容。
+
+查询内容：{prompt[:200]}{'...' if len(prompt) > 200 else ''}
+
+⚠️ 注意：当前使用的是基于规则的降级模式，生成的内容可能不够准确和专业。
+
+建议：
+1. 安装 transformers 库以启用本地模型推理
+2. 或配置 OpenAI 兼容 API 以获得更好的生成效果
+
+安装 transformers：
+```bash
+pip install transformers torch sentence-transformers
+```
+
+安装后，系统将自动切换到更好的生成模式。""",
+            success=True,
+            model='rule_based',
+            finish_reason='stop'
+        )
+
+
+class LLMService:
+    """LLM 服务层"""
+    
+    _instance: Optional['LLMService'] = None
     
     def __new__(cls, *args, **kwargs):
         if cls._instance is None:
             cls._instance = super().__new__(cls)
         return cls._instance
     
-    def __init__(self):
-        self.loaded_models = {}
+    def __init__(
+        self,
+        config: LLMConfig = None,
+        domain_template: DomainTemplate = None,
+        provider_type: str = 'auto'
+    ):
+        if hasattr(self, '_initialized') and self._initialized:
+            return
+        
+        self.config = config or LLMConfig()
+        self.domain_template = domain_template
+        self._provider: Optional[BaseLLMProvider] = None
+        self._provider_type = provider_type
+        self._initialized = False
     
-    def load_model(self, model_type: str = 'simple', **kwargs) -> BaseLLM:
+    def _initialize(self):
+        """初始化提供者"""
+        if self._initialized:
+            return
+        
+        logger.info(f"初始化 LLM 服务，模型类型: {self.config.model_type}")
+        
+        if self.domain_template is None:
+            from src.config import get_template_manager
+            manager = get_template_manager()
+            self.domain_template = manager.get_template('default')
+        
+        provider = self._create_provider()
+        
+        if provider is None or not provider.is_available():
+            logger.warning("首选提供者不可用，使用降级方案")
+            provider = RuleBasedProvider(self.config)
+        
+        self._provider = provider
+        self._initialized = True
+        logger.info(f"LLM 服务初始化完成，使用提供者: {type(self._provider).__name__}")
+    
+    def _create_provider(self) -> Optional[BaseLLMProvider]:
+        """创建提供者"""
+        model_type = self.config.model_type.lower()
+        
+        if model_type in ['huggingface', 'transformers', 'local']:
+            provider = HuggingFaceProvider(self.config)
+            if provider.is_available():
+                return provider
+            logger.warning("HuggingFace 提供者不可用")
+        
+        elif model_type in ['openai', 'api', 'openai_compatible']:
+            provider = OpenAICompatibleProvider(self.config)
+            if provider.is_available():
+                return provider
+            logger.warning("OpenAI 提供者不可用")
+        
+        elif model_type in ['rule', 'simple', 'fallback']:
+            return RuleBasedProvider(self.config)
+        
+        elif model_type == 'auto':
+            providers = [
+                (HuggingFaceProvider, self.config),
+                (OpenAICompatibleProvider, self.config),
+            ]
+            
+            for provider_class, cfg in providers:
+                try:
+                    provider = provider_class(cfg)
+                    if provider.is_available():
+                        return provider
+                except Exception as e:
+                    logger.debug(f"提供者 {provider_class.__name__} 不可用: {e}")
+        
+        return None
+    
+    def get_provider(self) -> BaseLLMProvider:
+        """获取当前提供者"""
+        self._initialize()
+        return self._provider
+    
+    def set_domain_template(self, template: DomainTemplate):
+        """设置领域模板"""
+        self.domain_template = template
+    
+    def generate(
+        self,
+        prompt: str,
+        template_id: str = None,
+        **kwargs
+    ) -> GenerationResult:
         """
-        加载模型
+        生成文本
         
         Args:
-            model_type: 模型类型 ('simple', 'huggingface')
-            **kwargs: 其他参数
+            prompt: 输入提示
+            template_id: 模板 ID（可选）
+            **kwargs: 其他生成参数
         
         Returns:
-            LLM 实例
+            生成结果
         """
-        cache_key = f"{model_type}_{kwargs.get('model_name', 'default')}"
+        self._initialize()
         
-        if cache_key in self.loaded_models:
-            return self.loaded_models[cache_key]
+        if template_id and self.domain_template:
+            template = self.domain_template.get_prompt_template(template_id)
+            if template:
+                try:
+                    formatted_prompt = template.format(**kwargs)
+                except KeyError:
+                    formatted_prompt = prompt
+                
+                kwargs['max_tokens'] = kwargs.get('max_tokens', template.max_tokens)
+                kwargs['temperature'] = kwargs.get('temperature', template.temperature)
+                kwargs['top_p'] = kwargs.get('top_p', template.top_p)
+                
+                prompt = formatted_prompt
         
-        if model_type == 'simple':
-            model = SimpleTemplateLLM(kwargs)
-        elif model_type == 'huggingface':
-            model = HuggingFaceLLM(**kwargs)
-        else:
-            print(f"未知的模型类型: {model_type}，使用简单模板模式")
-            model = SimpleTemplateLLM(kwargs)
+        result = self._provider.generate(prompt, **kwargs)
         
-        self.loaded_models[cache_key] = model
-        return model
+        if not result.success:
+            logger.warning(f"生成失败，尝试降级方案")
+            fallback = RuleBasedProvider(self.config)
+            result = fallback.generate(prompt, **kwargs)
+        
+        return result
     
-    def unload_model(self, model_type: str, model_name: str = 'default'):
-        """卸载模型"""
-        cache_key = f"{model_type}_{model_name}"
-        if cache_key in self.loaded_models:
-            del self.loaded_models[cache_key]
-
-
-class LLMService:
-    """LLM 服务层 - 提供高级功能"""
-    
-    def __init__(self, config: Dict = None):
-        self.config = config or {}
-        self.model_loader = ModelLoader()
-        self.llm = None
-        self.default_config = GenerationConfig()
-    
-    def _get_llm(self) -> BaseLLM:
-        """获取 LLM 实例"""
-        if self.llm is None:
-            model_type = self.config.get('model_type', 'simple')
-            self.llm = self.model_loader.load_model(
-                model_type=model_type,
-                **self.config
-            )
-        return self.llm
-    
-    def summarize(self, text: str, max_length: int = 200) -> str:
-        """
-        文本摘要
+    def generate_with_template(
+        self,
+        template_id: str,
+        **kwargs
+    ) -> GenerationResult:
+        """使用模板生成"""
+        self._initialize()
         
-        Args:
-            text: 输入文本
-            max_length: 最大摘要长度
+        if self.domain_template is None:
+            raise ValueError("未设置领域模板")
         
-        Returns:
-            摘要文本
-        """
-        prompt = f"""请对以下文本进行简洁的摘要，限制在 {max_length} 字以内：
-
-文本内容：
-{text}
-
-摘要："""
+        template = self.domain_template.get_prompt_template(template_id)
+        if template is None:
+            raise ValueError(f"模板不存在: {template_id}")
         
-        config = GenerationConfig(
-            max_new_tokens=max_length,
-            temperature=0.3,
-            top_p=0.9
+        try:
+            prompt = template.format(**kwargs)
+        except KeyError as e:
+            logger.error(f"模板变量缺失: {e}")
+            raise ValueError(f"模板 {template_id} 需要变量: {e}")
+        
+        return self._provider.generate(
+            prompt,
+            max_tokens=template.max_tokens,
+            temperature=template.temperature,
+            top_p=template.top_p
+        )
+    
+    def summarize(
+        self,
+        text: str,
+        max_length: int = 300,
+        **kwargs
+    ) -> str:
+        """文本摘要"""
+        result = self.generate(
+            "",
+            template_id='summarize',
+            text=text,
+            max_length=max_length,
+            **kwargs
+        )
+        return result.text if result.success else ""
+    
+    def extract_key_points(
+        self,
+        text: str,
+        **kwargs
+    ) -> List[str]:
+        """提取关键要点"""
+        result = self.generate(
+            "",
+            template_id='extract_key_points',
+            text=text,
+            **kwargs
         )
         
-        return self._get_llm().generate(prompt, config)
-    
-    def extract_key_points(self, text: str) -> List[str]:
-        """
-        提取关键要点
-        
-        Args:
-            text: 输入文本
-        
-        Returns:
-            关键要点列表
-        """
-        prompt = f"""请从以下文本中提取 3-5 个关键要点，每个要点用一句话概括：
-
-文本内容：
-{text}
-
-关键要点：
-1."""
-        
-        config = GenerationConfig(
-            max_new_tokens=300,
-            temperature=0.3,
-            top_p=0.9
-        )
-        
-        response = self._get_llm().generate(prompt, config)
+        if not result.success:
+            return []
         
         points = []
-        for line in response.split('\n'):
+        for line in result.text.split('\n'):
             line = line.strip()
             if line and (line[0].isdigit() or line.startswith('-')):
                 point = line.lstrip('0123456789.- ').strip()
                 if point:
                     points.append(point)
         
-        return points if points else [response]
+        return points if points else [result.text]
     
-    def compare_studies(self, studies: List[Dict]) -> str:
-        """
-        比较多个研究
-        
-        Args:
-            studies: 研究列表，每个包含 title, summary 等字段
-        
-        Returns:
-            比较分析文本
-        """
+    def compare_studies(
+        self,
+        studies: List[Dict],
+        **kwargs
+    ) -> str:
+        """比较研究"""
         studies_text = ""
         for i, study in enumerate(studies, 1):
             studies_text += f"""【研究 {i}】
@@ -486,109 +896,109 @@ class LLMService:
 
 """
         
-        prompt = f"""请对以下多个研究进行对比分析，从方法、性能、优势、局限性等维度进行比较：
-
-{studies_text}
-
-请以结构化的方式输出对比分析："""
-        
-        config = GenerationConfig(
-            max_new_tokens=800,
-            temperature=0.5,
-            top_p=0.9
+        result = self.generate(
+            "",
+            template_id='generate_comparison',
+            context=studies_text,
+            **kwargs
         )
         
-        return self._get_llm().generate(prompt, config)
+        return result.text if result.success else ""
     
-    def extract_research_insights(self, text: str) -> Dict:
-        """
-        提取研究洞察
+    def generate_review_section(
+        self,
+        section_type: str,
+        topic: str,
+        context: str,
+        **kwargs
+    ) -> str:
+        """生成综述章节"""
+        template_map = {
+            'introduction': 'generate_introduction',
+            'method_review': 'generate_method_review',
+            'comparison': 'generate_comparison',
+            'conclusion': 'generate_conclusion'
+        }
         
-        Args:
-            text: 输入文本
+        template_id = template_map.get(section_type, 'generate_introduction')
         
-        Returns:
-            包含研究洞察的字典
-        """
-        prompt = f"""请从以下文献中提取以下信息：
-1. 研究问题
-2. 提出的方法
-3. 主要贡献
-4. 实验结果
-5. 局限性
-
-文献内容：
-{text}
-
-请以 JSON 格式输出："""
-        
-        config = GenerationConfig(
-            max_new_tokens=500,
-            temperature=0.3,
-            top_p=0.9
+        result = self.generate(
+            "",
+            template_id=template_id,
+            topic=topic,
+            context=context,
+            **kwargs
         )
         
-        response = self._get_llm().generate(prompt, config)
+        return result.text if result.success else ""
+    
+    def extract_entities(
+        self,
+        text: str,
+        **kwargs
+    ) -> List[Dict]:
+        """抽取实体"""
+        result = self.generate(
+            "",
+            template_id='extract_entities',
+            text=text,
+            **kwargs
+        )
+        
+        if not result.success:
+            return []
         
         try:
             import json
-            insights = json.loads(response)
-        except:
-            insights = {
-                'raw_response': response,
-                'research_question': '',
-                'method': '',
-                'contributions': [],
-                'results': '',
-                'limitations': ''
-            }
+            entities = json.loads(result.text)
+            if isinstance(entities, list):
+                return entities
+            elif isinstance(entities, dict):
+                return entities.get('entities', [])
+        except json.JSONDecodeError:
+            logger.warning(f"无法解析实体抽取结果: {result.text[:100]}")
         
-        return insights
+        return []
     
-    def generate_structured_review(self, context: str, 
-                                     research_topic: str = None) -> str:
-        """
-        生成结构化综述
+    def extract_relations(
+        self,
+        text: str,
+        entities: List[Dict] = None,
+        **kwargs
+    ) -> List[Dict]:
+        """抽取关系"""
+        entities_str = json.dumps(entities, ensure_ascii=False) if entities else "[]"
         
-        Args:
-            context: 上下文信息（检索到的文献）
-            research_topic: 研究主题
-        
-        Returns:
-            结构化综述文本
-        """
-        topic_str = f"关于 '{research_topic}' 的" if research_topic else ""
-        
-        prompt = f"""请基于以下文献资料，撰写一篇{topic_str}文献综述。要求：
-1. 结构清晰，包含引言、方法综述、研究脉络、对比分析、结论等部分
-2. 逻辑严密，观点明确
-3. 引用文献时请注明来源编号
-
-文献资料：
-{context}
-
-请开始撰写综述："""
-        
-        config = GenerationConfig(
-            max_new_tokens=2000,
-            temperature=0.7,
-            top_p=0.9,
-            repetition_penalty=1.2
+        result = self.generate(
+            "",
+            template_id='extract_relations',
+            text=text,
+            entities=entities_str,
+            **kwargs
         )
         
-        return self._get_llm().generate(prompt, config)
+        if not result.success:
+            return []
+        
+        try:
+            import json
+            relations = json.loads(result.text)
+            if isinstance(relations, list):
+                return relations
+            elif isinstance(relations, dict):
+                return relations.get('relations', [])
+        except json.JSONDecodeError:
+            logger.warning(f"无法解析关系抽取结果: {result.text[:100]}")
+        
+        return []
     
-    def answer_question(self, question: str, context: str = None) -> str:
-        """
-        基于上下文回答问题
-        
-        Args:
-            question: 问题
-            context: 上下文信息
-        
-        Returns:
-            回答
-        """
+    def answer_question(
+        self,
+        question: str,
+        context: str = None,
+        **kwargs
+    ) -> str:
+        """回答问题"""
         if context:
             prompt = f"""请基于以下上下文回答问题：
 
@@ -601,10 +1011,6 @@ class LLMService:
         else:
             prompt = f"请回答以下问题：{question}\n\n回答："
         
-        config = GenerationConfig(
-            max_new_tokens=500,
-            temperature=0.7,
-            top_p=0.9
-        )
+        result = self.generate(prompt, **kwargs)
         
-        return self._get_llm().generate(prompt, config)
+        return result.text if result.success else ""
