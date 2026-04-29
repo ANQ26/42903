@@ -1,0 +1,138 @@
+{
+    "version": "1.0",
+    "name": "default",
+    "display_name": "默认通用模板",
+    "description": "适用于所有领域的通用配置模板",
+    
+    "entity_patterns": {
+        "research_topic": {
+            "entity_type": "research_topic",
+            "keywords": [
+                "machine learning", "deep learning", "neural network", 
+                "artificial intelligence", "data science", "natural language processing",
+                "computer vision", "reinforcement learning"
+            ],
+            "regex_patterns": [
+                r'"[^"]{3,100}"',
+                r'\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b'
+            ],
+            "confidence": 0.7,
+            "extract_from_text": true,
+            "extract_from_metadata": true
+        },
+        "method": {
+            "entity_type": "method",
+            "keywords": [
+                "CNN", "RNN", "LSTM", "GRU", "Transformer", "BERT", "GPT",
+                "GAN", "VAE", "diffusion", "attention mechanism",
+                "reinforcement learning", "transfer learning", "few-shot learning"
+            ],
+            "regex_patterns": [
+                r'\b(CNN|RNN|LSTM|GRU|Transformer|BERT|GPT|GAN|VAE)\b'
+            ],
+            "confidence": 0.8,
+            "extract_from_text": true,
+            "extract_from_metadata": false
+        },
+        "dataset": {
+            "entity_type": "dataset",
+            "keywords": [
+                "ImageNet", "COCO", "MNIST", "CIFAR", "VOC",
+                "SQuAD", "GLUE", "MMLU"
+            ],
+            "regex_patterns": [],
+            "confidence": 0.9,
+            "extract_from_text": true,
+            "extract_from_metadata": false
+        },
+        "author": {
+            "entity_type": "author",
+            "keywords": [],
+            "regex_patterns": [],
+            "confidence": 1.0,
+            "extract_from_text": false,
+            "extract_from_metadata": true
+        }
+    },
+    
+    "relation_patterns": {
+        "uses_method": {
+            "relation_type": "uses_method",
+            "keywords": [
+                "use", "uses", "using", "used", "employ", "utilize", "apply"
+            ],
+            "confidence": 0.6
+        },
+        "proposes": {
+            "relation_type": "proposes",
+            "keywords": [
+                "propose", "proposes", "proposing", "proposed",
+                "introduce", "introduces", "introducing", "introduced",
+                "present", "presents", "presenting", "presented"
+            ],
+            "confidence": 0.7
+        },
+        "improves": {
+            "relation_type": "improves",
+            "keywords": [
+                "improve", "improves", "improving", "improved",
+                "outperform", "outperforms", "outperforming", "outperformed",
+                "enhance", "enhances", "enhancing", "enhanced"
+            ],
+            "confidence": 0.6
+        },
+        "extends": {
+            "relation_type": "extends",
+            "keywords": [
+                "extend", "extends", "extending", "extended",
+                "build on", "builds on", "based on"
+            ],
+            "confidence": 0.6
+        },
+        "researches": {
+            "relation_type": "researches",
+            "keywords": [],
+            "confidence": 0.4
+        }
+    },
+    
+    "prompt_templates": {
+        "introduction": {
+            "template_name": "introduction",
+            "template": "请基于以下文献资料，撰写关于 '{topic}' 的研究背景与意义介绍。要求：\n1. 阐述该研究领域的重要性\n2. 说明当前研究面临的主要挑战\n3. 概述现有研究的主要方向\n\n文献资料：\n{context}\n\n请撰写引言（300-500字）：",
+            "max_tokens": 800,
+            "temperature": 0.7
+        },
+        "conclusion": {
+            "template_name": "conclusion",
+            "template": "请基于对 '{topic}' 领域的文献分析，撰写总结与展望部分。要求：\n1. 总结该领域的主要研究成果\n2. 分析当前研究存在的局限性\n3. 展望未来的研究方向和机会\n\n请撰写（300-400字）：",
+            "max_tokens": 600,
+            "temperature": 0.7
+        },
+        "key_insights": {
+            "template_name": "key_insights",
+            "template": "请从以下研究上下文中提取3-5个关键洞察。要求：\n1. 每个洞察简洁明了（一句话）\n2. 涵盖研究的主要发现\n3. 具有学术价值\n\n研究上下文：\n{context}\n\n请以 JSON 数组格式返回，例如：\n[\"洞察1\", \"洞察2\", \"洞察3\"]",
+            "max_tokens": 300,
+            "temperature": 0.5
+        },
+        "research_gaps": {
+            "template_name": "research_gaps",
+            "template": "请基于以下研究分析，识别当前领域存在的3-5个研究空白。要求：\n1. 每个空白简洁明了（一句话）\n2. 具有实际研究价值\n3. 可以作为未来研究方向\n\n研究分析：\n{context}\n\n请以 JSON 数组格式返回，例如：\n[\"空白1\", \"空白2\", \"空白3\"]",
+            "max_tokens": 300,
+            "temperature": 0.5
+        },
+        "future_directions": {
+            "template_name": "future_directions",
+            "template": "请基于以下研究分析，建议3-5个未来研究方向。要求：\n1. 每个方向简洁明了（一句话）\n2. 具有可行性\n3. 符合领域发展趋势\n\n研究分析：\n{context}\n\n请以 JSON 数组格式返回，例如：\n[\"方向1\", \"方向2\", \"方向3\"]",
+            "max_tokens": 300,
+            "temperature": 0.6
+        }
+    },
+    
+    "metadata": {
+        "created_at": "2025-01-01",
+        "updated_at": "2025-01-01",
+        "author": "System",
+        "version": "1.0"
+    }
+}
